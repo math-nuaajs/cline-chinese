@@ -259,3 +259,57 @@ function truncateOutput(content: string): string {
 		...lines.slice(-afterLimit),
 	].join("\n")
 }
+export interface GitBranchInfo {
+	currentBranch: string
+	remoteBranches: string[]
+	isDetached: boolean
+}
+
+export async function getGitBranchInfo(cwd: string): Promise<GitBranchInfo | null> {
+	try {
+		const isInstalled = await checkGitInstalled()
+		if (!isInstalled) {
+			console.error("Git is not installed")
+			return null
+		}
+
+		const isRepo = await checkGitRepo(cwd)
+		if (!isRepo) {
+			console.error("Not a git repository")
+			return null
+		}
+
+		// 获取当前分支
+		const { stdout: currentBranchOutput } = await execAsync("git branch --show-current", { cwd })
+		const currentBranch = currentBranchOutput.trim()
+
+		// 获取远程仓库
+		const { stdout: remoteBranchesOutput } = await execAsync("git remote -v", { cwd })
+		const remoteBranches = remoteBranchesOutput
+			.trim()
+			.split("\n")
+			.filter((branch) => branch.length > 0)
+
+		// 检查是否处于分离HEAD状态
+		const isDetached = currentBranch === ""
+
+		return {
+			currentBranch: isDetached ? "HEAD (detached)" : currentBranch,
+			remoteBranches,
+			isDetached,
+		}
+	} catch (error) {
+		console.error("Error getting git branch info:", error)
+		return null
+	}
+}
+
+export async function getCurrentBranch(cwd: string): Promise<string | null> {
+	try {
+		const branchInfo = await getGitBranchInfo(cwd)
+		return branchInfo?.currentBranch || null
+	} catch (error) {
+		console.error("Error getting current branch:", error)
+		return null
+	}
+}

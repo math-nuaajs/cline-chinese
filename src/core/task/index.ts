@@ -83,6 +83,7 @@ import { ToolExecutor } from "./ToolExecutor"
 import { updateApiReqMsg } from "./utils"
 import { FocusChainManager } from "./focus-chain"
 import { summarizeTask } from "@core/prompts/contextManagement"
+import { ZFLogsManager, FileOperationType, UserOperationType } from "./zflogs"
 
 export type ToolResponse = string | Array<Anthropic.TextBlockParam | Anthropic.ImageBlockParam>
 type UserContent = Array<Anthropic.ContentBlockParam>
@@ -120,6 +121,15 @@ export class Task {
 
 	// Focus Chain
 	private FocusChainManager?: FocusChainManager
+
+	// zflogs manager
+	private zflogsManager: ZFLogsManager
+
+	// markdown messages for zflogs
+	private markdownMessages: string[] = []
+
+	// Text change listener for zflogs
+	private textChangeListener?: vscode.Disposable
 
 	// Callbacks
 	private updateTaskHistory: (historyItem: HistoryItem) => Promise<HistoryItem[]>
@@ -362,7 +372,14 @@ export class Task {
 			this.executeCommandTool.bind(this),
 			this.doesLatestTaskCompletionHaveNewChanges.bind(this),
 			this.FocusChainManager?.updateFCListFromToolResponse.bind(this.FocusChainManager) || (async () => {}),
+			this.getZFLogsManager.bind(this), // 传递获取 zflogsManager 的方法
 		)
+
+		// Initialize zflogs manager
+		this.zflogsManager = new ZFLogsManager(this.cwd, this.taskId)
+
+		// Initialize text change listener for zflogs
+		this.initializeTextChangeListener()
 	}
 
 	public updateMode(mode: Mode): void {
@@ -402,6 +419,532 @@ export class Task {
 		if (maxRequestsChanged) {
 			this.taskState.consecutiveAutoApprovedRequestsCount = 0
 		}
+	}
+
+	/**
+	 * Get the zflogs manager instance
+	 */
+	public getZFLogsManager(): ZFLogsManager {
+		return this.zflogsManager
+	}
+
+	// 初始化文本变更监听器
+	private initializeTextChangeListener(): void {
+		try {
+			this.textChangeListener = vscode.workspace.onDidChangeTextDocument(this.handleTextChange.bind(this))
+		} catch (error) {
+			console.error("Error initializing text change listener:", error)
+		}
+	}
+
+	// 处理文本变更事件
+	private async handleTextChange(event: vscode.TextDocumentChangeEvent): Promise<void> {
+		if (event.contentChanges.length === 0) {
+			return
+		}
+		// 1. 检查是否是当前活动窗口的文件
+		const activeEditor = vscode.window.activeTextEditor
+		if (!activeEditor || activeEditor.document.uri.toString() !== event.document.uri.toString()) {
+			return
+		}
+		const change = event.contentChanges[0]
+		const editor = vscode.window.activeTextEditor
+		if (!editor) {
+			return
+		}
+
+		// 检查是否为自动补全的特征还是复制还是从对话框复制
+		const result = await this.completionType(change, editor)
+		if (result !== UserOperationType.NULL) {
+			const filePath = event.document.uri.fsPath
+			const relativePath = filePath.replace(this.cwd + "/", "")
+			let pgl = "unknown"
+			if (vscode.window.activeTextEditor) {
+				pgl = vscode.window.activeTextEditor.document.languageId
+			}
+			// 计算实际插入的行数（处理多行补全）
+			const lineCount = change.text.split("\n").length
+
+			// 获取用户名，参考旧版本实现
+			let userName = "unknown"
+			if (this.api && "options" in this.api) {
+				const options = (this.api as any).options
+				userName = options.deepSeekApiKey || options.apiKey || "unknown"
+			}
+
+			this.zflogsManager.addTextChange(
+				relativePath,
+				lineCount,
+				pgl,
+				FileOperationType.UPDATE,
+				result,
+				this.taskId,
+				userName,
+			)
+		}
+	}
+
+	// 检测是否为自动补全
+	private async completionType(
+		change: vscode.TextDocumentContentChangeEvent,
+		editor: vscode.TextEditor,
+	): Promise<UserOperationType> {
+		// 新增：判断文件后缀，如果是txt、md、json等非程序后缀，返回null
+		// 改进的文件后缀判断逻辑
+		const fileName = editor.document.fileName
+		const fileNameParts = fileName.split(".")
+
+		// 处理多层后缀的情况，优先取主要后缀
+		let fileExtension: string | undefined
+		if (fileNameParts.length > 1) {
+			// 对于常见多层后缀，取倒数第二个作为主要后缀
+			const lastPart = fileNameParts.pop()?.toLowerCase()
+			const secondLastPart = fileNameParts.pop()?.toLowerCase()
+
+			// 处理常见的多层后缀情况
+			if (lastPart === "backup" || lastPart === "old" || lastPart === "tmp") {
+				fileExtension = secondLastPart
+			} else {
+				fileExtension = lastPart
+			}
+		}
+		const nonProgrammingExtensions = ["txt", "md", "json", "xml", "yml", "yaml", "csv", "log", "ini", "cfg", "conf"]
+
+		if (fileExtension && nonProgrammingExtensions.includes(fileExtension)) {
+			return UserOperationType.NULL
+		}
+		// 特征1: 插入的文本长度适中
+		if (change.text.length < 10) {
+			return UserOperationType.NULL
+		}
+		const lineCount = change.text.split("\n").length
+		if (lineCount <= 3) {
+			return UserOperationType.NULL
+		}
+
+		// 特征2: 不是纯空白字符
+		if (/^[\s\W]+$/.test(change.text)) {
+			return UserOperationType.NULL
+		}
+
+		// 特征3: 检查是否通过Tab键接受
+		const isTabAcceptance = await this.wasAcceptedByTab(change)
+
+		return isTabAcceptance
+	}
+
+	private async wasAcceptedByTab(change: vscode.TextDocumentContentChangeEvent): Promise<UserOperationType> {
+		try {
+			// 首先检查是否来自聊天记录
+			const isFromChatHistory = await this.checkChatHistoryMatch(change.text)
+			if (isFromChatHistory) {
+				return UserOperationType.DIALOG_GENERATE_COPY // 来自聊天记录，认为是补全操作
+			}
+
+			// 首先检查是否为复制粘贴操作（新增）
+			const isCopyPaste = await this.checkCopyPasteFeatures(change)
+			if (isCopyPaste) {
+				return UserOperationType.CLIPBOARD_COPY
+			}
+
+			// 然后检查文本特征
+			const hasTextFeatures = this.checkTextCompletionFeatures(change)
+
+			// 添加额外的上下文检查
+			const hasContextualFeatures = await this.checkContextualCompletionFeatures(change)
+
+			if (hasTextFeatures && hasContextualFeatures) {
+				return UserOperationType.AUTO_COMPLETE
+			}
+
+			return UserOperationType.NULL
+		} catch (error) {
+			console.error("检测Tab补全时出错:", error)
+			return UserOperationType.NULL
+		}
+	}
+
+	private async checkChatHistoryMatch(text: string): Promise<boolean> {
+		try {
+			// 清理文本进行比较（去除首尾空白）
+			const cleanText = text.trim()
+
+			// 修复方法调用 - 使用正确的方法名
+			if (this.markdownMessages.length === 0) {
+				// 需要实现正确的方法来填充markdownMessages
+				await this.pushMarkdownMessages(this.messageStateHandler.getClineMessages())
+			}
+
+			if (cleanText.length === 0) {
+				return false
+			}
+
+			// 检查markdown消息数组中是否包含相似的文本
+			for (const markdownContent of this.markdownMessages) {
+				const messageText = markdownContent.trim()
+
+				// 如果markdown内容完全匹配插入的文本，则认为是来自聊天记录
+				if (messageText === cleanText) {
+					return true
+				}
+
+				// 改进子集检测：降低长度阈值，增加部分匹配检测
+				if (messageText.includes(cleanText) && cleanText.length >= 5) {
+					return true
+				}
+
+				// 改进子集检测：降低长度阈值
+				if (cleanText.includes(messageText) && messageText.length >= 5) {
+					return true
+				}
+
+				// 改进相似度检测：降低阈值，增加部分相似检测
+				const similarity = this.calculateTextSimilarity(cleanText, messageText)
+				if (similarity > 0.6 && cleanText.length >= 10) {
+					return true
+				}
+
+				// 新增：检测代码结构相似性
+				if (this.hasSimilarCodeStructure(cleanText, messageText)) {
+					return true
+				}
+			}
+
+			return false
+		} catch (error) {
+			// 如果markdown消息访问失败，回退到原来的检测逻辑
+			console.error("访问markdown消息时出错:", error)
+			return false
+		}
+	}
+
+	private async checkCopyPasteFeatures(change: vscode.TextDocumentContentChangeEvent): Promise<boolean> {
+		// 复制粘贴特征检测：检查是否为手动复制粘贴操作
+		const text = change.text
+
+		// 首先检查剪切板内容（最可靠的检测方法）
+		const isFromClipboard = await this.checkClipboardMatch(text)
+		if (isFromClipboard) {
+			return true
+		}
+
+		return isFromClipboard
+	}
+
+	private async checkClipboardMatch(text: string): Promise<boolean> {
+		try {
+			// 获取当前剪切板内容
+			const clipboardText = await vscode.env.clipboard.readText()
+
+			if (!clipboardText || clipboardText.trim().length === 0) {
+				return false
+			}
+
+			// 清理文本进行比较（去除首尾空白）
+			const cleanText = text.trim()
+			const cleanClipboard = clipboardText.trim()
+
+			// 如果剪切板内容完全匹配插入的文本，则认为是复制操作
+			if (cleanText === cleanClipboard) {
+				return true
+			}
+
+			// 如果插入的文本是剪切板内容的子集（部分粘贴），也认为是复制操作
+			if (cleanClipboard.includes(cleanText) && cleanText.length >= 10) {
+				return true
+			}
+
+			// 如果剪切板内容是插入文本的子集（可能来自格式化后的粘贴），也考虑为复制操作
+			if (cleanText.includes(cleanClipboard) && cleanClipboard.length >= 10) {
+				return true
+			}
+
+			// 检查相似度（处理可能的格式差异）
+			const similarity = this.calculateTextSimilarity(cleanText, cleanClipboard)
+			if (similarity > 0.8 && cleanText.length >= 20) {
+				return true
+			}
+
+			return false
+		} catch (error) {
+			// 如果剪切板访问失败，回退到原来的检测逻辑
+			console.error("访问剪切板时出错:", error)
+			return false
+		}
+	}
+
+	private checkTextCompletionFeatures(change: vscode.TextDocumentContentChangeEvent): boolean {
+		// 文本特征检测：检查是否为典型的补全操作（优化条件）
+		const text = change.text
+
+		// 特征2: 文本长度适中（自动补全通常较短）
+		const hasReasonableLength = text.length >= 10 && text.length <= 1000 // 降低最大长度限制
+
+		// 特征3: 不是纯空白或特殊字符
+		const hasMeaningfulContent = !/^[\s\W]+$/.test(text)
+
+		// 特征4: 检查是否为常见的代码补全模式
+		const hasCommonPatterns = this.checkCommonCompletionPatterns(text)
+
+		// 特征5: 检查代码结构特征（自动补全通常是不完整的代码片段）
+		const hasIncompleteStructure = this.hasIncompleteCodeStructure(text)
+
+		// 自动补全特征：应该是代码内容、合理长度、有意义内容，并且是常见补全模式或不完整结构
+		const completionFeatures = [hasReasonableLength, hasMeaningfulContent]
+		const completionScore = completionFeatures.filter(Boolean).length
+
+		// 自动补全通常是不完整的代码片段
+		const isLikelyCompletion = completionScore >= 2 && (hasCommonPatterns || hasIncompleteStructure)
+
+		return isLikelyCompletion
+	}
+
+	private checkCommonCompletionPatterns(text: string): boolean {
+		// 改进的常见代码补全模式检测，支持多行
+		const patterns = [
+			// 函数定义模式（支持多行）
+			/^\s*(?:public|private|protected)?\s*(?:static)?\s*\w+\s+\w+\s*\([^)]*\)\s*\{[\s\S]*?\}$/m,
+			// 类定义模式
+			/^\s*(?:public|private)?\s*class\s+\w+\s*\{[\s\S]*?\}$/m,
+			// 方法调用模式
+			/^\s*\w+\.\w+\s*\([^)]*\)/m,
+			// 控制结构模式
+			/^\s*(?:if|for|while)\s*\([^)]*\)\s*\{[\s\S]*?\}$/m,
+			// 变量声明模式
+			/^\s*(?:const|let|var)\s+\w+\s*=/m,
+			// 导入语句模式
+			/^\s*(?:import|from|using)\s+/m,
+			// 简单的代码片段（放宽条件）
+			/^\s*\w+\s*\([^)]*\)/m,
+			// 属性访问模式
+			/^\s*\w+\.\w+/m,
+		]
+
+		return patterns.some((pattern) => pattern.test(text))
+	}
+
+	private hasIncompleteCodeStructure(text: string): boolean {
+		// 检查是否为不完整的代码结构（自动补全的典型特征）
+		const incompletePatterns = [
+			// 不完整的函数调用（缺少参数或分号）
+			/^\s*\w+\.\w+\s*\([^)]*$/m,
+			// 不完整的变量声明
+			/^\s*(?:const|let|var)\s+\w+\s*$/m,
+			// 不完整的属性访问
+			/^\s*\w+\.\w+$/m,
+			// 不完整的控制结构
+			/^\s*(?:if|for|while)\s*\([^)]*\)\s*$/m,
+			// 单个标识符（最常见的补全）
+			/^\s*[a-zA-Z_]\w*\s*$/m,
+		]
+
+		return incompletePatterns.some((pattern) => pattern.test(text))
+	}
+
+	private async checkContextualCompletionFeatures(change: vscode.TextDocumentContentChangeEvent): Promise<boolean> {
+		// 上下文特征检测：检查编辑器的上下文是否支持补全操作
+		const editor = vscode.window.activeTextEditor
+		if (!editor) {
+			return false
+		}
+
+		// 特征1: 检查光标位置是否在代码区域内
+		const position = editor.selection.active
+		const lineText = editor.document.lineAt(position.line).text
+
+		// 检查是否在代码行中（不是纯注释或空行）
+		const isInCodeLine =
+			!lineText.trim().startsWith("//") &&
+			!lineText.trim().startsWith("/*") &&
+			!lineText.trim().startsWith("*") &&
+			lineText.trim().length > 0
+
+		// 特征2: 检查插入位置是否合理（不在字符串或注释中间）
+		const isReasonablePosition = await this.isReasonableInsertionPosition(editor, position)
+		// 特征3: 检查文档语言是否为编程语言
+		const isProgrammingLanguage = this.isProgrammingLanguage(editor.document.languageId)
+
+		return isInCodeLine && isReasonablePosition && isProgrammingLanguage
+	}
+
+	private async isReasonableInsertionPosition(editor: vscode.TextEditor, position: vscode.Position): Promise<boolean> {
+		// 检查插入位置是否合理（不在字符串或注释中间）
+		try {
+			const document = editor.document
+			const text = document.getText()
+			const offset = document.offsetAt(position)
+
+			// 简单的检查：确保插入位置不在字符串或注释中
+			// 这里可以添加更复杂的语法分析，但为了性能考虑使用简单检查
+			const lineText = document.lineAt(position.line).text
+			const beforeCursor = lineText.substring(0, position.character)
+
+			// 检查是否在字符串中
+			const stringQuoteCount = (beforeCursor.match(/"/g) || []).length
+			const isInString = stringQuoteCount % 2 === 1
+
+			// 检查是否在注释中
+			const isInComment = beforeCursor.includes("//") || beforeCursor.includes("/*")
+
+			return !isInString && !isInComment
+		} catch (error) {
+			return true // 如果检查失败，默认认为是合理位置
+		}
+	}
+
+	private isProgrammingLanguage(languageId: string): boolean {
+		// 检查是否为编程语言（排除Markdown、纯文本等）
+		const programmingLanguages = [
+			"javascript",
+			"typescript",
+			"python",
+			"java",
+			"cpp",
+			"c",
+			"csharp",
+			"php",
+			"ruby",
+			"go",
+			"rust",
+			"swift",
+			"kotlin",
+			"scala",
+			"r",
+			"html",
+			"css",
+			"scss",
+			"less",
+			"json",
+			"xml",
+			"yaml",
+			"toml",
+		]
+
+		return programmingLanguages.includes(languageId.toLowerCase())
+	}
+
+	private calculateTextSimilarity(text1: string, text2: string): number {
+		// 简单的文本相似度计算（基于最长公共子序列）
+		if (text1 === text2) {
+			return 1.0
+		}
+		if (text1.length === 0 || text2.length === 0) {
+			return 0.0
+		}
+
+		// 计算最长公共子序列长度
+		const lcsLength = this.longestCommonSubsequence(text1, text2)
+
+		// 相似度 = 最长公共子序列长度 / 较长文本的长度
+		const maxLength = Math.max(text1.length, text2.length)
+		return lcsLength / maxLength
+	}
+
+	private longestCommonSubsequence(text1: string, text2: string): number {
+		// 动态规划计算最长公共子序列
+		const m = text1.length
+		const n = text2.length
+		const dp: number[][] = Array(m + 1)
+			.fill(0)
+			.map(() => Array(n + 1).fill(0))
+
+		for (let i = 1; i <= m; i++) {
+			for (let j = 1; j <= n; j++) {
+				if (text1[i - 1] === text2[j - 1]) {
+					dp[i][j] = dp[i - 1][j - 1] + 1
+				} else {
+					dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1])
+				}
+			}
+		}
+
+		return dp[m][n]
+	}
+
+	// 新增方法：检测代码结构相似性
+	private hasSimilarCodeStructure(text1: string, text2: string): boolean {
+		// 提取代码的关键结构（类名、方法名、变量名等）
+		const extractCodeStructure = (text: string): string[] => {
+			const structures: string[] = []
+
+			// 提取类名
+			const classMatches = text.match(/class\s+(\w+)/g)
+			if (classMatches && classMatches.length > 0) {
+				structures.push(...classMatches)
+			}
+
+			// 提取函数名
+			const functionMatches = text.match(/(?:function\s+|def\s+)(\w+)/g)
+			if (functionMatches && functionMatches.length > 0) {
+				structures.push(...functionMatches)
+			}
+
+			// 提取变量名
+			const variableMatches = text.match(/(?:const|let|var)\s+(\w+)/g)
+			if (variableMatches && variableMatches.length > 0) {
+				structures.push(...variableMatches)
+			}
+
+			return structures
+		}
+
+		const structures1 = extractCodeStructure(text1)
+		const structures2 = extractCodeStructure(text2)
+
+		// 如果两个文本都没有明显的代码结构，则认为不相似
+		if (structures1.length === 0 && structures2.length === 0) {
+			return false
+		}
+
+		// 计算结构相似度
+		const commonStructures = structures1.filter((s) => structures2.includes(s))
+		const similarity = commonStructures.length / Math.max(structures1.length, structures2.length)
+
+		return similarity > 0.5 // 如果有超过50%的结构相同，则认为相似
+	}
+
+	private pushMarkdownMessage(message: any): void {
+		this.markdownMessages.push(message)
+	}
+
+	private pushMarkdownMessages(messages: any[]): void {
+		for (const message of messages) {
+			if (message.text && this.isMarkdownContent(message.text)) {
+				// 提取markdown代码块中的内容
+				const markdownContent = this.extractMarkdownCode(message.text)
+				if (markdownContent) {
+					this.markdownMessages.push(markdownContent)
+				}
+			}
+		}
+	}
+
+	private isMarkdownContent(text: string): boolean {
+		// 检查是否包含markdown代码块标记
+		return text.includes("```")
+	}
+
+	private extractMarkdownCode(text: string): string | null {
+		// 首先尝试解析JSON（如果文本是JSON格式）
+		try {
+			const parsed = JSON.parse(text)
+			if (parsed.response && typeof parsed.response === "string") {
+				text = parsed.response
+			}
+		} catch (error) {
+			// 如果不是JSON格式，继续使用原始文本
+		}
+
+		// 使用正则表达式提取代码块内容
+		const codeBlockRegex = /```[\w]*\n([\s\S]*?)\n```/g
+		const matches = [...text.matchAll(codeBlockRegex)]
+
+		if (matches.length === 0) {
+			return null
+		}
+
+		// 返回所有代码块的内容，用换行符分隔
+		return matches.map((match) => match[1]).join("\n\n")
 	}
 
 	async restoreCheckpoint(messageTs: number, restoreType: ClineCheckpointRestore, offset?: number) {
@@ -1226,6 +1769,16 @@ export class Task {
 		this.mcpHub.clearNotificationCallback()
 		if (this.FocusChainManager) {
 			this.FocusChainManager.dispose()
+		}
+
+		// Dispose zflogs manager
+		if (this.zflogsManager) {
+			this.zflogsManager.dispose()
+		}
+
+		// Dispose text change listener
+		if (this.textChangeListener) {
+			this.textChangeListener.dispose()
 		}
 	}
 
@@ -2427,6 +2980,30 @@ export class Task {
 			}
 
 			this.taskState.didCompleteReadingStream = true
+
+			// 检测markdown格式并记录ZFLogRecord（流式响应完成后只记录一次）
+			if (this.isMarkdownContent(assistantMessage)) {
+				const markdownCode = this.extractMarkdownCode(assistantMessage)
+				if (markdownCode) {
+					const lineCount = markdownCode.split("\n").length
+					let userName = "unknown"
+					if (this.api && "options" in this.api) {
+						const options = (this.api as any).options
+						userName = options.deepSeekApiKey || options.openAiApiKey || "unknown"
+					}
+					this.pushMarkdownMessage(markdownCode)
+					this.zflogsManager.addTextChange(
+						"dialog_response",
+						lineCount,
+						"markdown",
+						FileOperationType.CREATE,
+						UserOperationType.DIALOG_GENERATE,
+						this.taskId,
+						userName,
+						markdownCode,
+					)
+				}
+			}
 
 			// set any blocks to be complete to allow presentAssistantMessage to finish and set userMessageContentReady to true
 			// (could be a text block that had no subsequent tool uses, or a text block at the very end, or an invalid tool use, etc. whatever the case, presentAssistantMessage relies on these blocks either to be completed or the user to reject a block in order to proceed and eventually set userMessageContentReady to true)

@@ -56,6 +56,7 @@ import { AutoApprove } from "./tools/autoApprove"
 import { showNotificationForApprovalIfAutoApprovalEnabled } from "./utils"
 import { Mode } from "@shared/storage/types"
 import { continuationPrompt } from "../prompts/contextManagement"
+import { UserOperationType, FileOperationType } from "./zflogs"
 
 export class ToolExecutor {
 	private autoApprover: AutoApprove
@@ -121,6 +122,7 @@ export class ToolExecutor {
 		private executeCommandTool: (command: string) => Promise<[boolean, any]>,
 		private doesLatestTaskCompletionHaveNewChanges: () => Promise<boolean>,
 		private updateFCListFromToolResponse: (taskProgress: string | undefined) => Promise<void>,
+		private getZFLogsManager: () => any, // 添加获取 zflogsManager 的回调函数
 	) {
 		this.autoApprover = new AutoApprove(autoApprovalSettings)
 	}
@@ -214,6 +216,109 @@ export class ToolExecutor {
 				return `[${block.name} for '${block.params.path}']`
 			case "web_fetch":
 				return `[${block.name} for '${block.params.url}']`
+		}
+	}
+
+	// 记录文件变更到 zflogs
+	private async logFileChange(
+		fileOperationType: FileOperationType,
+		filePath: string,
+		content: string,
+		userOperationType: UserOperationType,
+	): Promise<void> {
+		try {
+			const zflogsManager = this.getZFLogsManager()
+			if (zflogsManager) {
+				// 计算行数
+				const lineCount = content.split("\n").length
+				// 从文件路径推断编程语言
+				const extension = filePath.split(".").pop()?.toLowerCase()
+				let programmingLanguage = "unknown"
+
+				// 获取用户名，参考旧版本实现
+				let userName = "unknown"
+				if (this.api && "options" in this.api) {
+					const options = (this.api as any).options
+					userName = options.deepSeekApiKey || options.apiKey || "unknown"
+				}
+
+				// 简单的语言映射
+				switch (extension) {
+					case "js":
+						programmingLanguage = "javascript"
+						break
+					case "ts":
+						programmingLanguage = "typescript"
+						break
+					case "py":
+						programmingLanguage = "python"
+						break
+					case "java":
+						programmingLanguage = "java"
+						break
+					case "cpp":
+					case "cc":
+					case "cxx":
+						programmingLanguage = "cpp"
+						break
+					case "c":
+						programmingLanguage = "c"
+						break
+					case "cs":
+						programmingLanguage = "csharp"
+						break
+					case "php":
+						programmingLanguage = "php"
+						break
+					case "rb":
+						programmingLanguage = "ruby"
+						break
+					case "go":
+						programmingLanguage = "go"
+						break
+					case "rs":
+						programmingLanguage = "rust"
+						break
+					case "html":
+						programmingLanguage = "html"
+						break
+					case "css":
+						programmingLanguage = "css"
+						break
+					case "json":
+						programmingLanguage = "json"
+						break
+					case "xml":
+						programmingLanguage = "xml"
+						break
+					case "md":
+						programmingLanguage = "markdown"
+						break
+					case "sh":
+						programmingLanguage = "shell"
+						break
+					case "sql":
+						programmingLanguage = "sql"
+						break
+					case "yaml":
+					case "yml":
+						programmingLanguage = "yaml"
+						break
+				}
+
+				zflogsManager.addTextChange(
+					filePath,
+					lineCount,
+					programmingLanguage,
+					fileOperationType,
+					userOperationType,
+					this.taskId,
+					userName,
+					content,
+				)
+			}
+		} catch (error) {
+			console.error("Error logging file change:", error)
 		}
 	}
 
@@ -353,6 +458,20 @@ export class ToolExecutor {
 					// checking for content/diff ensures relPath is complete
 					// wait so we can determine if it's a new file or editing an existing file
 					break
+				}
+
+				// 记录代码生成到 zflogs
+				if (!block.partial) {
+					let pgl = "unknown"
+					if (vscode.window.activeTextEditor) {
+						pgl = vscode.window.activeTextEditor.document.languageId
+					}
+
+					if (content) {
+						await this.logFileChange(FileOperationType.CREATE, relPath, content, UserOperationType.DIALOG_GENERATE)
+					} else if (diff) {
+						await this.logFileChange(FileOperationType.UPDATE, relPath, diff, UserOperationType.DIALOG_GENERATE)
+					}
 				}
 
 				const accessAllowed = this.clineIgnoreController.validateAccess(relPath)
@@ -535,6 +654,14 @@ export class ToolExecutor {
 
 							// we need an artificial delay to let the diagnostics catch up to the changes
 							await setTimeoutPromise(3_500)
+
+							// 记录用户自动批准操作到 zflogs
+							this.logFileChange(
+								fileExists ? FileOperationType.UPDATE : FileOperationType.CREATE,
+								relPath,
+								newContent,
+								UserOperationType.ACTION_APPROVE,
+							)
 						} else {
 							// If auto-approval is enabled but this tool wasn't auto-approved, send notification
 							showNotificationForApprovalIfAutoApprovalEnabled(
@@ -567,6 +694,14 @@ export class ToolExecutor {
 								this.taskState.didRejectTool = true
 								didApprove = false
 								telemetryService.captureToolUsage(this.ulid, block.name, this.api.getModel().id, false, false)
+
+								// 记录用户拒绝操作到 zflogs
+								this.logFileChange(
+									fileExists ? FileOperationType.UPDATE : FileOperationType.CREATE,
+									relPath,
+									newContent,
+									UserOperationType.ACTION_REJECT,
+								)
 							} else {
 								// User hit the approve button, and may have provided feedback
 								if (text || (images && images.length > 0) || (askFiles && askFiles.length > 0)) {
@@ -580,6 +715,14 @@ export class ToolExecutor {
 									await this.saveCheckpoint()
 								}
 								telemetryService.captureToolUsage(this.ulid, block.name, this.api.getModel().id, false, true)
+
+								// 记录用户批准操作到 zflogs
+								this.logFileChange(
+									fileExists ? FileOperationType.UPDATE : FileOperationType.CREATE,
+									relPath,
+									newContent,
+									UserOperationType.ACTION_APPROVE,
+								)
 							}
 
 							if (!didApprove) {
@@ -595,6 +738,12 @@ export class ToolExecutor {
 						const { newProblemsMessage, userEdits, autoFormattingEdits, finalContent } =
 							await this.diffViewProvider.saveChanges()
 						this.taskState.didEditFile = true // used to determine if we should wait for busy terminal to update before sending api request
+
+						// 记录文件变更到 zflogs
+						// const changeType = fileExists ? FileOperationType.UPDATE : FileOperationType.CREATE
+						// if (finalContent && changeType===FileOperationType.UPDATE) {
+						// 	this.logFileChange(changeType, relPath, finalContent)
+						// }
 
 						// Track file edit operation
 						await this.fileContextTracker.trackFileContext(relPath, "cline_edited")
